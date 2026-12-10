@@ -309,7 +309,6 @@
       font-size: 15px;
     }
 
-    /* 숨긴 기사 복원 창 */
     .restore-backdrop {
       position: fixed;
       inset: 0;
@@ -486,8 +485,9 @@
 
   <script>
     const APPS_SCRIPT_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbwL81MxpKvBlQ79nJqHRUANGvh3eBlzbh6C6TQUlISya0ZnuP1XCVJrX9e9sB-Ol_9r/exec";
-    const STORAGE_CACHED_KEY = "lg_twins_saved_articles_v1";
+    const STORAGE_CACHED_KEY = "lg_twins_saved_articles_v2";
     const STORAGE_HIDDEN_KEY = "lg_twins_hidden_articles_v1";
+    const MIN_TIMESTAMP = new Date("2026-12-01T00:00:00+09:00").getTime();
 
     let newsItems = [];
     let hiddenMap = new Map();
@@ -509,6 +509,15 @@
       return String(item.link || item.title || "").trim();
     }
 
+    function normalizeTitleKey(title) {
+      return String(title || "").replace(/[\s\[\]\(\)"'‘’“”·….,!?-]/g, "").toLowerCase();
+    }
+
+    function isRecentArticle(item) {
+      if (!item || typeof item.timestamp !== "number" || isNaN(item.timestamp)) return false;
+      return item.timestamp >= MIN_TIMESTAMP;
+    }
+
     function loadHiddenMap() {
       try {
         const raw = localStorage.getItem(STORAGE_HIDDEN_KEY);
@@ -517,7 +526,9 @@
         if (Array.isArray(parsed)) {
           parsed.forEach(function(item) {
             const id = getArticleId(item);
-            if (id) map.set(id, item);
+            if (id && isRecentArticle(item)) {
+              map.set(id, item);
+            }
           });
         }
         return map;
@@ -536,8 +547,19 @@
     function loadSavedArticles() {
       try {
         const raw = localStorage.getItem(STORAGE_CACHED_KEY);
-        const parsed = raw ? JSON.parse(raw) : [];
-        return Array.isArray(parsed) ? parsed : [];
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return parsed.filter(isRecentArticle);
+        }
+        // 이전 v1 키에 남아있던 기사 중 12월 1일 이후 기사만 마이그레이션
+        const legacyRaw = localStorage.getItem("lg_twins_saved_articles_v1");
+        if (legacyRaw) {
+          const legacyParsed = JSON.parse(legacyRaw);
+          if (Array.isArray(legacyParsed)) {
+            return legacyParsed.filter(isRecentArticle);
+          }
+        }
+        return [];
       } catch (e) {
         return [];
       }
@@ -566,21 +588,20 @@
     }
 
     function mergeArticles(existingList, incomingList) {
+      const titleSeen = new Set();
       const map = new Map();
 
-      existingList.forEach(function(item) {
+      const combined = [].concat(incomingList || [], existingList || []);
+      sortArticles(combined).forEach(function(item) {
+        if (!isRecentArticle(item)) return;
         const id = getArticleId(item);
-        if (id && !hiddenMap.has(id)) {
-          map.set(id, item);
-        }
-      });
+        const titleKey = normalizeTitleKey(item.title);
+        if (!id || !titleKey) return;
+        if (hiddenMap.has(id)) return;
+        if (titleSeen.has(titleKey)) return;
 
-      incomingList.forEach(function(item) {
-        const id = getArticleId(item);
-        if (id && !hiddenMap.has(id)) {
-          const prev = map.get(id);
-          map.set(id, Object.assign({}, prev || {}, item));
-        }
+        titleSeen.add(titleKey);
+        map.set(id, item);
       });
 
       return sortArticles(Array.from(map.values()));
@@ -596,7 +617,7 @@
         return getArticleId(entry) !== id;
       });
       saveArticlesToStorage(newsItems);
-      statusTextEl.textContent = "기사 " + newsItems.length + "건 표시 중";
+      statusTextEl.textContent = "기사 " + newsItems.length + "건 표시 중 (2026.12.01 이후)";
       renderNews();
     }
 
@@ -608,7 +629,7 @@
 
       newsItems = mergeArticles(newsItems, [item]);
       saveArticlesToStorage(newsItems);
-      statusTextEl.textContent = "기사 " + newsItems.length + "건 표시 중";
+      statusTextEl.textContent = "기사 " + newsItems.length + "건 표시 중 (2026.12.01 이후)";
       renderNews();
       renderRestoreList();
 
@@ -624,7 +645,7 @@
 
       newsItems = mergeArticles(newsItems, allHidden);
       saveArticlesToStorage(newsItems);
-      statusTextEl.textContent = "기사 " + newsItems.length + "건 표시 중";
+      statusTextEl.textContent = "기사 " + newsItems.length + "건 표시 중 (2026.12.01 이후)";
       renderNews();
       closeRestoreModal();
     }
@@ -675,6 +696,7 @@
 
     function renderNews() {
       const filtered = newsItems.filter(function(item) {
+        if (!isRecentArticle(item)) return false;
         const id = getArticleId(item);
         if (hiddenMap.has(id)) return false;
         const matchCategory = currentCategory === "all" || item.category === currentCategory;
@@ -724,11 +746,13 @@
       });
     }
 
-    async function loadLiveNews() {
+    async function loadLiveNews(forceRefresh) {
       hiddenMap = loadHiddenMap();
+      saveHiddenMap();
       updateRestoreButton();
 
       newsItems = mergeArticles(loadSavedArticles(), []);
+      saveArticlesToStorage(newsItems);
       if (newsItems.length > 0) {
         renderNews();
       }
@@ -741,10 +765,12 @@
         return;
       }
 
-      statusTextEl.textContent = "업데이트 확인 중...";
+      statusTextEl.textContent = forceRefresh ? "최신 기사 강제 갱신 중..." : "업데이트 확인 중...";
 
       try {
-        const res = await fetch(APPS_SCRIPT_WEB_APP_URL);
+        const sep = APPS_SCRIPT_WEB_APP_URL.indexOf("?") === -1 ? "?" : "&";
+        const query = forceRefresh ? (sep + "refresh=1&_t=" + Date.now()) : "";
+        const res = await fetch(APPS_SCRIPT_WEB_APP_URL + query, { cache: "no-store" });
         if (!res.ok) throw new Error("피드 응답 오류");
         const data = await res.json();
         const incoming = Array.isArray(data.articles) ? data.articles : [];
@@ -753,7 +779,7 @@
         saveArticlesToStorage(newsItems);
 
         statusTextEl.textContent =
-          "기사 " + newsItems.length + "건 · " + (data.updatedAt || "방금") + " 기준";
+          "기사 " + newsItems.length + "건 · " + (data.updatedAt || "방금") + " 기준 (2026.12.01 이후)";
         renderNews();
       } catch (err) {
         if (newsItems.length > 0) {
@@ -782,7 +808,7 @@
     });
 
     refreshBtn.addEventListener("click", function() {
-      loadLiveNews();
+      loadLiveNews(true);
     });
 
     openRestoreBtn.addEventListener("click", openRestoreModal);
@@ -794,7 +820,7 @@
       }
     });
 
-    loadLiveNews();
+    loadLiveNews(false);
   </script>
 </body>
 </html>
